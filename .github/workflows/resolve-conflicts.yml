@@ -1,0 +1,155 @@
+name: Resolve merge conflicts
+
+# Reusable workflow: finds the pull requests that conflict with the default branch and lets Claude resolve them.
+# The calling workflow decides when it runs and must be named in `caller`.
+on:
+  workflow_call:
+    inputs:
+      pr:
+        description: Pull request number (empty = every conflicting pull request)
+        type: string
+        required: false
+      caller:
+        description: File name of the calling workflow, which is started again for each pull request
+        type: string
+        default: resolve-conflicts.yml
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  find:
+    if: ${{ !inputs.pr }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write # start the resolve runs
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BASE: ${{ github.event.repository.default_branch }}
+      CALLER: ${{ inputs.caller }}
+    steps:
+      - name: Start a run for each conflicting pull request
+        run: |
+          # GitHub computes mergeability in the background, so ask again while it is unknown.
+          for attempt in 1 2 3 4 5 6; do
+            sleep 10
+            prs=$(gh pr list --base "$BASE" --state open --limit 100 --json number,mergeable,isDraft,isCrossRepository \
+              --jq '[.[] | select((.isDraft or .isCrossRepository) | not)]')
+            jq -e 'all(.mergeable != "UNKNOWN")' <<<"$prs" >/dev/null && break
+          done
+          for pr in $(jq '.[] | select(.mergeable == "CONFLICTING") | .number' <<<"$prs"); do
+            gh workflow run "$CALLER" --ref "$BASE" -f pr="$pr"
+          done
+
+  resolve:
+    if: ${{ inputs.pr }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: resolve-conflicts-${{ inputs.pr }}
+      cancel-in-progress: false
+    permissions:
+      contents: read # the push uses the Claude app token
+      pull-requests: write # the report comment
+      id-token: write
+    # GH_TOKEN is set per step: inside the Claude step it must be the action's own token, which pushes.
+    env:
+      GH_REPO: ${{ github.repository }}
+      PR: ${{ inputs.pr }}
+      BASE: ${{ github.event.repository.default_branch }}
+    steps:
+      - name: Find the pull request branch
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$PR" =~ ^[0-9]+$ ]]
+          info=$(gh pr view "$PR" --json headRefName,state,isCrossRepository)
+          jq -e '.state == "OPEN" and (.isCrossRepository | not)' <<<"$info" >/dev/null
+          echo "branch=$(jq -r .headRefName <<<"$info")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.pr.outputs.branch }}
+          fetch-depth: 0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
+      - name: Merge the default branch
+        id: merge
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          echo "base=$(git rev-parse "origin/$BASE")" >> "$GITHUB_OUTPUT"
+          if git merge --no-commit --no-ff "origin/$BASE"; then
+            echo "Nothing to resolve."
+          elif [ -n "$(git diff --name-only --diff-filter=U)" ]; then
+            echo "conflicts=true" >> "$GITHUB_OUTPUT"
+          else
+            exit 1
+          fi
+
+      - name: Resolve the conflicts
+        id: claude
+        if: steps.merge.outputs.conflicts == 'true'
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          allowed_bots: github-actions # the find job starts this run
+          prompt: |
+            Pull request #${{ inputs.pr }} conflicts with ${{ github.event.repository.default_branch }}. A merge of that branch into
+            this one is already in progress in this checkout. Resolve it by the rules below. Also follow this
+            project's `.claude/merge-conflict-rules.md`, `AGENTS.md` and `CLAUDE.md` where they exist.
+
+            Work on the merge that is already in progress.
+
+            1. List the conflicted files with `git diff --name-only --diff-filter=U`.
+            2. Before editing, learn why each side changed: `git log -p HEAD --not MERGE_HEAD -- <file>` for the branch, `git log -p MERGE_HEAD --not HEAD -- <file>` for the default branch.
+            3. Resolve every hunk so that both intents survive. Do not take one side wholesale just to remove the markers, and do not add behavior that neither side had.
+            4. Look for breakage without markers: a symbol renamed or removed on one side and still used on the other. Search for it and fix it.
+            5. Other lockfiles: stop and ask. `package-lock.json`: never edit by hand. Run `git checkout --theirs -- package-lock.json`, then `npm install --package-lock-only --ignore-scripts`.
+            6. Stage the resolved files and commit with `git commit --no-edit`.
+
+            ## Stop and ask a person
+
+            Do not commit; explain what needs a decision, when:
+
+            - the two sides want incompatible behavior;
+            - the conflict touches money or billing logic, authentication or access rules, database migrations, `.github/workflows/`, or anything the project's rules list;
+            - one side deleted or moved a file that the other side changed;
+            - you are not sure the result is right.
+
+            Never rebase, force push, skip a test or weaken a check.
+
+            If you committed the merge, publish it with exactly `git push origin HEAD`.
+            If a person has to decide, do not commit or push.
+            In `summary`, write in Russian what you merged and how, or what has to be decided.
+          claude_args: |
+            --allowedTools "Read,Edit,Glob,Grep,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git add:*),Bash(git checkout --theirs -- package-lock.json),Bash(npm install --package-lock-only --ignore-scripts),Bash(git commit --no-edit),Bash(git push origin HEAD)"
+            --json-schema '{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]}'
+
+      - name: Report on the pull request
+        if: always() && steps.merge.outputs.conflicts == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.pr.outputs.branch }}
+          MERGED: ${{ steps.merge.outputs.base }}
+          RESULT: ${{ steps.claude.outputs.structured_output }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          git fetch origin "$BRANCH"
+          if git merge-base --is-ancestor "$MERGED" FETCH_HEAD; then
+            title='Конфликты с основной веткой решены. Проверьте merge-коммит перед мержем.'
+          else
+            title='Конфликты с основной веткой не решены, нужно участие человека.'
+          fi
+          summary=$(jq -r '.summary // empty' <<<"${RESULT:-null}")
+          gh pr comment "$PR" --body "$(printf '%s\n\n%s\n\n[Лог запуска](%s)' "$title" "$summary" "$RUN_URL")"
