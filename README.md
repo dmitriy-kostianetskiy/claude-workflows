@@ -47,3 +47,4 @@ The calling file must be named `resolve-conflicts.yml`, or pass its name in the 
 - A resolved merge can be logically wrong while every check passes. Read the merge commit before merging.
 - Claude does not run tests during the resolution; the repository's CI runs on the pushed commit.
 - Of the lockfiles, only `package-lock.json` is handled.
+- A merge that GitHub treats as changing `.github/workflows/` cannot be pushed, because the Claude app has no `workflows` permission. The comment says so; merge the default branch into the pull request by hand.
